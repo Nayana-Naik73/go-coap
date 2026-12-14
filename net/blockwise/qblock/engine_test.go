@@ -24,6 +24,11 @@ type qTestTransport struct {
 	sent            []*pool.Message
 	delayQBlockHook func(string)
 	scheduleErr     error
+	// sentContexts holds the context of each message in sent.
+	sentContexts []context.Context
+	// scheduleHook, if set, runs after a job is scheduled, before
+	// ScheduleQBlockKept returns.
+	scheduleHook func(key string)
 }
 
 type testClient struct {
@@ -69,6 +74,9 @@ func (c *qTestTransport) ScheduleQBlockKept(key string, deadline time.Time, run 
 		return true, nil
 	}
 	c.jobs[key] = qBlockTestJob{deadline, run}
+	if hook := c.scheduleHook; hook != nil {
+		hook(key)
+	}
 	return false, nil
 }
 func (c *qTestTransport) CancelQBlock(key string) { delete(c.jobs, key) }
@@ -91,6 +99,7 @@ func (c *qTestTransport) SendQBlock(msg *pool.Message) error {
 		return err
 	}
 	c.sent = append(c.sent, cloned)
+	c.sentContexts = append(c.sentContexts, msg.Context())
 	return nil
 }
 

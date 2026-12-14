@@ -118,19 +118,7 @@ func (b *Engine[C]) SetReceivingMessagesCacheMaxEntries(maxEntries int) {
 
 // CheckExpirations releases expired retained bodies and completed-request state.
 func (b *Engine[C]) CheckExpirations(now time.Time) {
-	b.q1ReceiveMu.Lock()
-	for key, transfer := range b.q1Receivers {
-		if !transfer.expires.After(now) {
-			delete(b.q1Receivers, key)
-			b.q1ReceiveBytes -= transfer.bytes
-			b.qReleaseBytes(transfer.bytes)
-			b.qReleaseTransfer()
-			if transfer.response != nil {
-				b.cc.ReleaseMessage(transfer.response)
-			}
-		}
-	}
-	b.q1ReceiveMu.Unlock()
+	b.retryQ1Missing(b.expireQ1Receivers(now))
 	b.q2SendMu.Lock()
 	for key, transfer := range b.q2Senders {
 		if !transfer.expires.After(now) {
@@ -143,6 +131,24 @@ func (b *Engine[C]) CheckExpirations(now time.Time) {
 		}
 	}
 	b.q2SendMu.Unlock()
+}
+
+// expireQ1Receivers releases expired Q1 transfers and returns the live ones
+// whose missing-payload report is not scheduled.
+func (b *Engine[C]) expireQ1Receivers(now time.Time) []q1UnscheduledReport {
+	var pending []q1UnscheduledReport
+	b.q1ReceiveMu.Lock()
+	defer b.q1ReceiveMu.Unlock()
+	for key, transfer := range b.q1Receivers {
+		if !transfer.expires.After(now) {
+			b.deleteQ1TransferLocked(key, transfer)
+			continue
+		}
+		if transfer.unscheduled {
+			pending = append(pending, q1UnscheduledReport{key: key, err: transfer.unscheduledErr})
+		}
+	}
+	return pending
 }
 
 func (b *Engine[C]) cloneMessage(r *pool.Message) *pool.Message {

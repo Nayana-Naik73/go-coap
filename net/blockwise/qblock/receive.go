@@ -50,6 +50,23 @@ type q1ReceiveTransfer struct {
 	continues          map[int64]uint32
 	completionSequence uint64
 	completionToken    string
+	// reportContext is the context of the last payload received, set with
+	// token and lastValue: the missing-payload report answers that payload
+	// (RFC 9177 section 4.4), so an OSCORE report is protected for the
+	// request its token names (RFC 8613 section 8.3). It does not inherit
+	// the request's cancellation, which a processor may end once the
+	// payload is handled; the transport stops the report when the
+	// connection closes.
+	reportContext context.Context
+	// reportAttempt counts the attempts to schedule the report. Only the
+	// latest one records its result, so an attempt that finishes after the
+	// report it armed has run and rearmed does not overwrite the rearm's.
+	reportAttempt uint64
+	// unscheduled is set when the deadline scheduler refused the report, and
+	// unscheduledErr is the refusal; CheckExpirations retries it while the
+	// transfer lives.
+	unscheduled    bool
+	unscheduledErr error
 }
 
 // withOSCOREIdentity scopes a transfer key to the OSCORE identity that
@@ -271,6 +288,12 @@ func (b *Engine[C]) removeExpiredQ1TransferLocked(key string, transfer *q1Receiv
 	if transfer == nil || transfer.expires.After(now) {
 		return false
 	}
+	b.deleteQ1TransferLocked(key, transfer)
+	return true
+}
+
+// deleteQ1TransferLocked forgets the transfer at key and releases its budget.
+func (b *Engine[C]) deleteQ1TransferLocked(key string, transfer *q1ReceiveTransfer) {
 	delete(b.q1Receivers, key)
 	b.q1ReceiveBytes -= transfer.bytes
 	b.qReleaseBytes(transfer.bytes)
@@ -278,7 +301,6 @@ func (b *Engine[C]) removeExpiredQ1TransferLocked(key string, transfer *q1Receiv
 	if transfer.response != nil {
 		b.cc.ReleaseMessage(transfer.response)
 	}
-	return true
 }
 
 func (b *Engine[C]) canCreateQ1TransferLocked() bool {
@@ -317,6 +339,7 @@ func (b *Engine[C]) handleQBlock1(
 		transfer.initialToken = bytes.Clone(r.Token())
 	}
 	transfer.lastValue = value
+	transfer.reportContext = context.WithoutCancel(r.Context())
 	b.q1ReceiveMu.Unlock()
 
 	payload, err := readQBody(r)
@@ -368,10 +391,7 @@ func (b *Engine[C]) addQ1PayloadLocked(key string, transfer *q1ReceiveTransfer, 
 		b.qReleaseBytes(cost)
 	}
 	if err != nil {
-		delete(b.q1Receivers, key)
-		b.q1ReceiveBytes -= transfer.bytes
-		b.qReleaseBytes(transfer.bytes)
-		b.qReleaseTransfer()
+		b.deleteQ1TransferLocked(key, transfer)
 		return false, duplicate, err
 	}
 	return complete, duplicate, nil
@@ -387,8 +407,16 @@ func (b *Engine[C]) respondQ1Incomplete(w *responsewriter.ResponseWriter[C], r *
 	if r.Type() != message.NonConfirmable {
 		return nil
 	}
-	if err := b.scheduleQ1Missing(r.Context(), key); err != nil {
-		return err
+	if err := b.scheduleQ1Missing(key); err != nil {
+		if !errors.Is(err, ErrQBlockScheduleFull) {
+			// The payload is refused, so the transfer is not kept either.
+			b.dropQ1Transfer(key, transfer)
+			return err
+		}
+		// The payload is stored, so refusing it would tell the client to give
+		// up a body the server keeps. The report is armed by the next payload
+		// of the body or by CheckExpirations once the scheduler has room.
+		b.errors(fmt.Errorf("cannot schedule Q-Block1 missing payload report: %w", err))
 	}
 	if duplicate {
 		b.q1ReceiveMu.Lock()
@@ -513,6 +541,7 @@ func (b *Engine[C]) completeQ1(w *responsewriter.ResponseWriter[C], r *pool.Mess
 		return nil
 	}
 	transfer.completed = true
+	transfer.unscheduled, transfer.unscheduledErr = false, nil
 	assembly := transfer.assembly
 	transfer.completionSequence = r.Sequence()
 	transfer.completionToken = string(r.Token())
@@ -655,7 +684,7 @@ func (b *Engine[C]) storeQ1Response(w *responsewriter.ResponseWriter[C], r *pool
 	return nil
 }
 
-func (b *Engine[C]) scheduleQ1Missing(ctx context.Context, key string) error {
+func (b *Engine[C]) scheduleQ1Missing(key string) error {
 	transport, ok := any(b.cc).(Transport)
 	if !ok {
 		return errors.New("Q-Block timer transport unavailable")
@@ -667,8 +696,10 @@ func (b *Engine[C]) scheduleQ1Missing(ctx context.Context, key string) error {
 		return nil
 	}
 	deadline := transfer.updated.Add(b.config.NonReceiveTimeout << transfer.retries)
+	transfer.reportAttempt++
+	attempt := transfer.reportAttempt
 	b.q1ReceiveMu.Unlock()
-	return transport.ScheduleQBlock("q1:"+key, deadline, func() error {
+	err := transport.ScheduleQBlock("q1:"+key, deadline, func() error {
 		b.q1ReceiveMu.Lock()
 		transfer := b.q1Receivers[key]
 		if transfer == nil || transfer.completed {
@@ -678,19 +709,17 @@ func (b *Engine[C]) scheduleQ1Missing(ctx context.Context, key string) error {
 		deadline := transfer.updated.Add(b.config.NonReceiveTimeout << transfer.retries)
 		if time.Now().Before(deadline) {
 			b.q1ReceiveMu.Unlock()
-			return b.scheduleQ1Missing(ctx, key)
+			return b.scheduleQ1Missing(key)
 		}
 		if !transfer.expires.After(time.Now()) || transfer.retries >= b.config.NonMaxRetransmit {
-			delete(b.q1Receivers, key)
-			b.q1ReceiveBytes -= transfer.bytes
-			b.qReleaseBytes(transfer.bytes)
-			b.qReleaseTransfer()
+			b.deleteQ1TransferLocked(key, transfer)
 			b.q1ReceiveMu.Unlock()
 			return nil
 		}
 		nums := transfer.assembly.missingSet(b.config.MaxPayloads)
 		token := bytes.Clone(transfer.token)
 		value := transfer.lastValue
+		ctx := transfer.reportContext
 		transfer.retries++
 		transfer.updated = time.Now()
 		b.q1ReceiveMu.Unlock()
@@ -710,8 +739,62 @@ func (b *Engine[C]) scheduleQ1Missing(ctx context.Context, key string) error {
 		if err != nil {
 			return err
 		}
-		return b.scheduleQ1Missing(ctx, key)
+		return b.scheduleQ1Missing(key)
 	})
+	b.setQ1UnscheduledReport(key, attempt, err)
+	return err
+}
+
+// setQ1UnscheduledReport records err, the result of the given attempt to
+// schedule the report of the transfer at key, unless a later attempt has
+// started: the report is pending when the scheduler refused it, and not once
+// it is scheduled or the connection has closed.
+func (b *Engine[C]) setQ1UnscheduledReport(key string, attempt uint64, err error) {
+	b.q1ReceiveMu.Lock()
+	defer b.q1ReceiveMu.Unlock()
+	transfer := b.q1Receivers[key]
+	if transfer == nil || transfer.completed || transfer.reportAttempt != attempt {
+		return
+	}
+	transfer.unscheduled, transfer.unscheduledErr = false, nil
+	if err != nil && !isContextError(err) {
+		transfer.unscheduled, transfer.unscheduledErr = true, err
+	}
+}
+
+// dropQ1Transfer forgets the transfer at key unless it has completed.
+func (b *Engine[C]) dropQ1Transfer(key string, transfer *q1ReceiveTransfer) {
+	b.q1ReceiveMu.Lock()
+	defer b.q1ReceiveMu.Unlock()
+	if b.q1Receivers[key] == transfer && !transfer.completed {
+		b.deleteQ1TransferLocked(key, transfer)
+	}
+}
+
+// retryQ1Missing schedules again the missing-payload reports that the
+// scheduler refused, so a body whose last payloads were lost still gets its
+// 4.08 before it expires. A refusal keeps the report pending; a full
+// scheduler is expected to free up and is not reported, and another error
+// is reported only when it differs from the previous refusal.
+func (b *Engine[C]) retryQ1Missing(pending []q1UnscheduledReport) {
+	for _, report := range pending {
+		err := b.scheduleQ1Missing(report.key)
+		if err == nil || errors.Is(err, ErrQBlockScheduleFull) || isContextError(err) {
+			continue
+		}
+		if report.err == nil || errors.Is(report.err, ErrQBlockScheduleFull) || report.err.Error() != err.Error() {
+			b.errors(fmt.Errorf("cannot schedule Q-Block1 missing payload report: %w", err))
+		}
+	}
+}
+
+func isContextError(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+type q1UnscheduledReport struct {
+	key string
+	err error
 }
 
 func respondQBlock1[C responsewriter.Client](
