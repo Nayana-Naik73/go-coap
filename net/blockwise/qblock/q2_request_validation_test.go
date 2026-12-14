@@ -116,6 +116,31 @@ func runQ2Jobs(t *testing.T, cc *qTestTransport) []int64 {
 	return nums
 }
 
+// sendQ2FirstSet runs the jobs scheduled so far once, so that the rest of
+// the first set is sent, and drops the next set scheduled after NON_TIMEOUT.
+// A Continue is only served for the set after one that was sent.
+func sendQ2FirstSet(t *testing.T, cc *qTestTransport) {
+	t.Helper()
+	jobs := cc.jobs
+	cc.jobs = make(map[string]qBlockTestJob)
+	for _, job := range jobs {
+		require.NoError(t, job.run())
+	}
+	cc.jobs = make(map[string]qBlockTestJob)
+	cc.sent = nil
+}
+
+// markQ2SetsSent records the payloads of the transfer under key up to
+// through as sent, as their set jobs would.
+func markQ2SetsSent(engine *Engine[*qTestTransport], key string, through int64) {
+	engine.q2SendMu.Lock()
+	defer engine.q2SendMu.Unlock()
+	transfer := engine.q2Senders[key]
+	for num := transfer.sentPrefix + 1; num <= through; num++ {
+		transfer.markSent(SZX16, num)
+	}
+}
+
 // TestQBlock2MoreOptionsThanMaxPayloads checks that a request with more
 // Q-Block2 options than MAX_PAYLOADS is answered: RFC 9177 does not limit
 // the options of a request, and 4.02 (Bad Option) would tell the client that
@@ -329,6 +354,7 @@ func TestQBlock2RejectedNonContinueStaysRetryable(t *testing.T) {
 	response, calls := dispatchQ2Request(t, engine, request, blocks)
 	require.Equal(t, 1, calls)
 	require.Equal(t, codes.Content, response.Code())
+	sendQ2FirstSet(t, cc)
 
 	// A recovery request delays the next set (RFC 9177 Section 7.2).
 	recovery := qTestRequest(t, "continue", q2Control{num: 3})
@@ -366,7 +392,7 @@ func TestQBlock2DeferredRejectedContinueStaysRetryable(t *testing.T) {
 	request.SetMessageID(1)
 	_, calls := dispatchQ2Request(t, engine, request, blocks)
 	require.Equal(t, 1, calls)
-	cc.jobs = make(map[string]qBlockTestJob)
+	sendQ2FirstSet(t, cc)
 
 	continueRequest := qTestRequest(t, "deferred", q2Control{num: 10, more: true}, q2Control{num: 11})
 	continueRequest.SetMessageID(2)
@@ -395,25 +421,28 @@ func TestQBlock2SetClaims(t *testing.T) {
 	request := qTestRequest(t, "claims", q2Control{num: 0, more: true})
 	_, calls := dispatchQ2Request(t, engine, request, 40)
 	require.Equal(t, 1, calls)
+	sendQ2FirstSet(t, engine.cc)
 	require.Len(t, engine.q2Senders, 1)
 	var key string
 	for key = range engine.q2Senders {
 		break
 	}
+	// The set from 10 is sent by its job while its claim is still pending.
+	markQ2SetsSent(engine, key, 19)
 
-	finish10, sent := engine.claimQ2Set(key, 10)
+	finish10, sent := engine.claimQ2Set(key, SZX16, 10, message.NonConfirmable)
 	require.False(t, sent)
-	finish20, sent := engine.claimQ2Set(key, 20)
+	finish20, sent := engine.claimQ2Set(key, SZX16, 20, message.NonConfirmable)
 	require.False(t, sent)
-	_, sent = engine.claimQ2Set(key, 20)
+	_, sent = engine.claimQ2Set(key, SZX16, 20, message.NonConfirmable)
 	require.True(t, sent, "a set being scheduled is not claimed twice")
-	finish10(ErrQBlockScheduleFull)
-	finish20(ErrQBlockScheduleFull)
+	finish10.end(ErrQBlockScheduleFull)
+	finish20.end(ErrQBlockScheduleFull)
 
-	finish, sent := engine.claimQ2Set(key, 10)
+	finish, sent := engine.claimQ2Set(key, SZX16, 10, message.NonConfirmable)
 	require.False(t, sent, "failed claims must leave the earlier progress")
-	finish(nil)
-	_, sent = engine.claimQ2Set(key, 10)
+	finish.end(nil)
+	_, sent = engine.claimQ2Set(key, SZX16, 10, message.NonConfirmable)
 	require.True(t, sent, "a scheduled set is not sent again")
 }
 
@@ -429,14 +458,14 @@ func lapseQ2Claims(engine *Engine[*qTestTransport]) {
 }
 
 // startQ2Transfer retains a NON whole-body response of blocks blocks for
-// token and drops its scheduled jobs.
+// token, sends the rest of its first set and drops the next one.
 func startQ2Transfer(t *testing.T, engine *Engine[*qTestTransport], token string, blocks int) {
 	t.Helper()
 	request := qTestRequest(t, token, q2Control{num: 0, more: true})
 	request.SetMessageID(1)
 	_, calls := dispatchQ2Request(t, engine, request, blocks)
 	require.Equal(t, 1, calls)
-	engine.cc.jobs = make(map[string]qBlockTestJob)
+	sendQ2FirstSet(t, engine.cc)
 }
 
 // q2UnwrittenContinue dispatches a NON Continue for num whose response is
@@ -510,22 +539,24 @@ func TestQBlock2SetClaimsAreIndependent(t *testing.T) {
 	for key = range engine.q2Senders {
 		break
 	}
+	// The set from 10 is sent by its job while its claim is still pending.
+	markQ2SetsSent(engine, key, 19)
 
-	failed, sent := engine.claimQ2Set(key, 10)
+	failed, sent := engine.claimQ2Set(key, SZX16, 10, message.NonConfirmable)
 	require.False(t, sent)
-	failed(ErrQBlockScheduleFull)
-	pending, sent := engine.claimQ2Set(key, 10)
+	failed.end(ErrQBlockScheduleFull)
+	pending, sent := engine.claimQ2Set(key, SZX16, 10, message.NonConfirmable)
 	require.False(t, sent, "a failed claim leaves its set retryable")
-	next, sent := engine.claimQ2Set(key, 20)
+	next, sent := engine.claimQ2Set(key, SZX16, 20, message.NonConfirmable)
 	require.False(t, sent, "a pending claim does not suppress the next set")
-	next(ErrQBlockScheduleFull)
+	next.end(ErrQBlockScheduleFull)
 
 	lapseQ2Claims(engine)
-	again, sent := engine.claimQ2Set(key, 10)
+	again, sent := engine.claimQ2Set(key, SZX16, 10, message.NonConfirmable)
 	require.False(t, sent, "a lapsed claim leaves its set retryable")
-	again(ErrQBlockScheduleFull)
-	pending(nil)
-	_, sent = engine.claimQ2Set(key, 10)
+	again.end(ErrQBlockScheduleFull)
+	pending.end(nil)
+	_, sent = engine.claimQ2Set(key, SZX16, 10, message.NonConfirmable)
 	require.True(t, sent, "a claim that succeeds after it lapsed still records its set")
 }
 
@@ -540,11 +571,11 @@ func TestQBlock2LapsedClaimsArePrunedForNUM0(t *testing.T) {
 		break
 	}
 	for range 3 {
-		_, sent := engine.claimQ2Set(key, 0)
+		_, sent := engine.claimQ2Set(key, SZX16, 0, message.NonConfirmable)
 		require.False(t, sent)
 	}
 	lapseQ2Claims(engine)
-	_, sent := engine.claimQ2Set(key, 0)
+	_, sent := engine.claimQ2Set(key, SZX16, 0, message.NonConfirmable)
 	require.False(t, sent)
 	engine.q2SendMu.Lock()
 	defer engine.q2SendMu.Unlock()

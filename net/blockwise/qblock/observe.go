@@ -265,7 +265,7 @@ func (b *Engine[C]) sendQ2Notification(response *pool.Message, transport Transpo
 	mode message.Type, transfer *q2SendTransfer,
 ) error {
 	count := max(int64(1), (transfer.size+szx.Size()-1)/szx.Size())
-	first, err := b.buildQBlock2ResponseFrom(response.Context(), key, response.Token(), szx, 0, transfer)
+	first, _, err := b.buildQBlock2ResponseFrom(response.Context(), key, response.Token(), szx, 0, transfer)
 	if err != nil {
 		b.endQ2FirstNotificationSend(key, transfer, mode, nil)
 		if errors.Is(err, errQBlock2ResponseNotFound) {
@@ -274,6 +274,15 @@ func (b *Engine[C]) sendQ2Notification(response *pool.Message, transport Transpo
 		return err
 	}
 	first.SetType(mode)
+	// NUM 0 is sent here rather than by a set job; record it so the sent
+	// prefix can advance and a Continue for the next set is accepted.
+	b.q2SendMu.Lock()
+	if b.q2Senders[key] == transfer {
+		if transfer.markSent(szx, 0) {
+			transfer.sentThrough = max(transfer.sentThrough, 0)
+		}
+	}
+	b.q2SendMu.Unlock()
 	err = b.sendQ2FirstNotificationPayload(transport, key, transfer, first)
 	b.cc.ReleaseMessage(first)
 	b.endQ2FirstNotificationSend(key, transfer, mode, err)

@@ -52,6 +52,12 @@ func (b *Engine[C]) scheduleQ2Set(ctx context.Context, job *q2SetJob[C], deadlin
 	if generation == nil || job.generation != nil && generation != job.generation {
 		return nil
 	}
+	// A newer notification of the other type may have replaced the transfer
+	// the request was checked against (RFC 7641 Section 4.5); its payloads
+	// are never sent with the type of the request.
+	if generation.mode != job.mode {
+		return nil
+	}
 	job.b, job.generation = b, generation
 	job.token = bytes.Clone(job.token)
 	jobKey := q2JobKey(job.key, job.token, job.nums, job.recovery)
@@ -122,7 +128,7 @@ func (s *q2SetJob[C]) recoveryDeadline() time.Time {
 }
 
 func (s *q2SetJob[C]) response(ctx context.Context, num int64) (*pool.Message, error) {
-	response, err := s.b.buildQBlock2ResponseFrom(ctx, s.key, s.token, s.szx, num, s.generation)
+	response, _, err := s.b.buildQBlock2ResponseFrom(ctx, s.key, s.token, s.szx, num, s.generation)
 	if err != nil {
 		return nil, err
 	}
@@ -130,13 +136,17 @@ func (s *q2SetJob[C]) response(ctx context.Context, num int64) (*pool.Message, e
 	if s.recovery {
 		response.Remove(message.Observe)
 	}
-	if s.wholeBody {
-		s.b.q2SendMu.Lock()
-		if s.b.q2Senders[s.key] == s.generation {
+	// Payloads sent for missing-block requests count for the sent prefix too:
+	// a client whose Continue was lost asks for the missing set and then
+	// continues after it (RFC 9177 Section 4.4). A payload at another block
+	// size than the one the progress counts in is not recorded (markSent).
+	s.b.q2SendMu.Lock()
+	if s.b.q2Senders[s.key] == s.generation {
+		if s.generation.markSent(s.szx, num) && s.wholeBody {
 			s.generation.sentThrough = max(s.generation.sentThrough, num)
 		}
-		s.b.q2SendMu.Unlock()
 	}
+	s.b.q2SendMu.Unlock()
 	return response, nil
 }
 
